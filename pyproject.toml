@@ -1,0 +1,20 @@
+[project]
+name = "masters"
+version = "0.2.0"
+description = "ERA5 spatio-temporal ML pipeline — XGBoost, LSTM, GNN adapters"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "xarray",
+    "zarr",
+    "dask",
+    "distributed",
+    "gcsfs",
+    "pyarrow",
+    "xgboost",
+    "netcdf4",
+    "numpy",
+    "pandas",
+    "torch",
+    "torch-geometric",
+]
