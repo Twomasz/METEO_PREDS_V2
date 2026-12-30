@@ -21,9 +21,6 @@ class CityGridPoint:
     def flat_index_for(self, n_lon: int) -> int:
         return self.lat_idx * n_lon + self.lon_idx
 
-    def feature_suffix(self) -> str:
-        return self.key
-
 
 def resolve_city_grid_points(
     latitudes: np.ndarray,
@@ -61,26 +58,3 @@ def resolve_city_grid_points(
         )
 
     return points
-
-
-def city_column_indices_for_grid(
-    variables: list[str],
-    city_points: list[CityGridPoint],
-    n_lat: int,
-    n_lon: int,
-    *,
-    target_var: str | None = None,
-) -> tuple[list[int], list[str]]:
-    """Return flat column indices and names for city outputs."""
-    vars_to_use = [target_var] if target_var else list(variables)
-    indices: list[int] = []
-    names: list[str] = []
-
-    for var in vars_to_use:
-        var_offset = variables.index(var) * n_lat * n_lon
-        for pt in city_points:
-            flat_idx = var_offset + pt.flat_index_for(n_lon)
-            indices.append(flat_idx)
-            names.append(f'{var}_{pt.key}')
-
-    return indices, names

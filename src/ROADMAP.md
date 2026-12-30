@@ -1,202 +1,86 @@
-# Roadmap — praca magisterska (prognozowanie pogody / ERA5 / GraphCast)
+# Stan projektu i decyzje
 
-> Dokument stanu projektu na **2026-08-17**.  
-> Cel: orientacja dla autora i agentów AI pracujących nad repozytorium w przyszłości.
+Krótkoterminowa prognoza pogody na siatce ERA5: Persistence, XGBoost, LSTM i GNN.
+Główna hipoteza: czy strata dwukrokowa `L(T_n) + λ·L(T_{n+1})` poprawia GNN.
 
----
+## Dane
 
-## 1. Cel projektu
+- WeatherBench2 (GCP), lata 2018–2022. **Train 2018–2020, val 2021, test 2022.**
+- `[t2m, msl, u10, v10]`, siatka 37 × 85 = 3145 węzłów, krok 3h.
+- Pola stałe: maska ląd-morze i wysokość terenu.
+- Hiperparametry wybieramy tylko na 2021. Rok 2022 służy wyłącznie do oceny końcowej.
 
-Budowa pipeline'u ML do prognozowania zmiennych atmosferycznych na podstawie danych reanalizy **ERA5**, z perspektywą porównania z podejściem **GraphCast** (DeepMind).
-
-**Wektor wyjściowy na węzeł siatki (+1 h):**
-
-```
-[t2m, msl, u10, v10]   # opcjonalnie + tp (flaga INCLUDE_TP_TARGET)
-```
-
-| Zmienna | ERA5 | Skrót | Rola |
-|---------|------|-------|------|
-| Temperatura 2 m | `2m_temperature` | `t2m` | target — benchmark, cykl dobowy |
-| Ciśnienie MSL | `mean_sea_level_pressure` | `msl` | target — kluczowe dla GNN / układy baryczne |
-| Wiatr U/V 10 m | `10m_u/v_component_of_wind` | `u10`, `v10` | target — relacja z gradientem ciśnienia |
-| Opady | `total_precipitation` | `tp` | **wejście** (domyślnie); opcjonalnie target |
-
-Docelowy kierunek:
-
-1. **Modularny projekt** — moduły w `src/`, egzekucja w notebookach Colab (`notebooks/`).
-2. **Benchmark tabularny** — osobny XGBoost GPU per target.
-3. **Modele grafowe / LSTM** — ten sam preprocessing, wektor 4–5 liczb na węzeł.
-
----
-
-## 2. Podział danych czasowych (5 lat)
-
-| Split | Lata | Liczba lat | Plik |
-|-------|------|------------|------|
-| **Train** | 2019, 2020, 2021 | 3 | `train.parquet` |
-| **Val** | 2022 | 1 | `val.parquet` |
-| **Test** | 2023 | 1 | `test.parquet` |
-
-Definicja w [`config.py`](../config.py): `YEARS`, `DATA_SPLITS`.
-
----
-
-## 3. Kluczowa decyzja architektoniczna
-
-| Aspekt | Wcześniejsze | Obecne |
-|--------|--------------|--------|
-| Źródło danych | CDS API | **GCP ARCO-ERA5** (Zarr DeepMind) |
-| Cache | wiele NetCDF | **`era5_regional_subset_v2.zarr`** |
-| Egzekucja | skrypty CLI | **notebooki Colab** + `src/` |
-| Targety | pojedynczy `t2m` | **4 targety:** t2m, msl, u10, v10 |
-
----
-
-## 4. Struktura projektu (modularny pipeline)
+## Struktura
 
 ```
-masters/
-├── config.py
-├── notebooks/
-│   ├── AGENTS.md
-│   └── 03_train.ipynb            # XGBoost benchmark (adapter)
-└── src/
-    ├── pipeline/
-    │   ├── core.py               # ERA5DataCore — download, cache, Z-score
-    │   ├── scalers.py            # ScalerStore (fit/save/inverse)
-    │   ├── graph.py              # edge_index (8-neighbor / radius)
-    │   └── adapters/
-    │       ├── xgboost.py        # XGBoostDatasetAdapter
-    │       ├── lstm.py           # LSTMDataLoaderAdapter
-    │       └── gnn.py            # GNNDatasetAdapter (PyG)
-    ├── demo_pipeline.py          # demo wszystkich 3 adapterów
-    ├── download_gcp.py           # wrapper → ERA5DataCore
-    ├── train.py                  # XGBoost benchmark via adapter
-    ├── preprocess.py             # legacy (Parquet + pressure levels)
-    └── evaluation/metrics.py
+config.py                  krok czasowy, zbiory, środowiska, profile, warianty
+scripts/                   pobieranie: próbka lokalna i pełny zbiór na Drive
+src/pipeline/download.py   jedyny moduł łączący się z GCP
+src/pipeline/storage.py    walidacja danych, .tar, staging na SSD
+src/pipeline/core.py       tensor stanów (T, N, V), skalery, miasta
+src/pipeline/windows.py    wspólne starty prognoz i cechy czasu
+src/pipeline/graph.py      graf i cechy krawędzi
+src/pipeline/adapters/     widok danych dla każdego modelu
+src/models/                GNN i LSTM
+src/training/              wspólna pętla i trenery
+src/evaluation/metrics.py  jedyny ewaluator i oba modele persistence
+src/run_experiment.py      punkt wejścia
+src/summarize.py           tabele i wykresy
+tests/                     testy na danych syntetycznych, bez sieci
 ```
 
-**Artefakty na Drive (`DATA_DIR`):**
-
-```
-/content/drive/MyDrive/masters/data/gcp/
-├── era5_core_4var.zarr           # cache 4 zmiennych surface
-├── era5_core_scalers.json        # Z-score per variable
-├── xgboost_{var}.json
-└── metrics.json
-```
-
-**Uruchomienie demo:**
+## Uruchamianie lokalne
 
 ```bash
-python -m src.demo_pipeline
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e '.[download,dev]'
+.venv/bin/python -m pytest
+.venv/bin/python -m scripts.download_local_sample     # ok. 2.7 GB transferu, raz
+.venv/bin/python -m src.run_experiment --profile smoke
 ```
 
----
+Colab: `notebooks/01_download.ipynb` (raz), potem `notebooks/03_train.ipynb`.
 
-## 5. Stan modułów
+## Decyzje metodologiczne
 
-| Moduł | Status | Opis |
-|-------|--------|------|
-| `src/pipeline/core.py` | ✅ | ERA5DataCore: GCP→Zarr, Z-score, inverse transform |
-| `src/pipeline/adapters/xgboost.py` | ✅ | Spłaszczenie siatki → tablica 2D (samples × features) |
-| `src/pipeline/adapters/lstm.py` | ✅ | Sliding window → `(batch, seq_len, features)` |
-| `src/pipeline/adapters/gnn.py` | ✅ | PyG `Data(x, edge_index, y)`, statyczny graf |
-| `src/demo_pipeline.py` | ✅ | Demo wszystkich adapterów na tym samym core |
-| `src/train.py` | ✅ | XGBoost benchmark via adapter |
-| `src/preprocess.py` | ⚠️ legacy | Stary Parquet pipeline (pressure levels) |
-| `notebooks/03_train.ipynb` | ✅ | Colab benchmark XGBoost |
+| Decyzja | Powód |
+|---|---|
+| Ocena na 5 miastach, w K / hPa / m/s | Wspólny cel wszystkich modeli. |
+| Te same starty prognoz dla każdego modelu | Pełne 24h historii i 24h przyszłości; okna nie przechodzą między splitami. |
+| Wszystkie modele przewidują przyrosty | Inaczej GNN miałby przewagę wynikającą z samej formy wyjścia. |
+| Strata dzielona przez typowy przyrost | W zwykłym Z-score `msl` ma tylko ok. 5% udziału w stracie przyrostów 3h. |
+| Dwa modele persistence | Dobowe jest dużo mocniejsze dla `t2m` przy +6h i +12h, zwykłe dla `msl`. |
+| Checkpoint: średnia z +3h i +6h | Wybór tylko po +3h faworyzowałby wariant 1-step. |
+| XGBoost i LSTM bezpośrednio per horyzont, GNN autoregresyjnie | XGBoost przewiduje tylko miasta, więc nie ma z czego zrobić kolejnego kroku. |
+| XGBoost: jeden seed | Długi bieg i niewielka losowość. |
 
----
+## Krok 1h
 
-## 6. Pipeline end-to-end
-
-```
-ERA5DataCore.download_and_cache()  →  era5_core_4var.zarr
-ERA5DataCore.fit_scalers()         →  era5_core_scalers.json
-ERA5DataCore.normalize()           →  z-normalized xarray (in memory)
-
-Adapters (same core):
-  XGBoostDatasetAdapter  →  X: (T, vars×grid),  y: (T, grid) per var
-  LSTMDataLoaderAdapter  →  (batch, seq_len, vars×grid)
-  GNNDatasetAdapter      →  Data(x: nodes×4, edge_index, y: nodes×4)
+```bash
+python -m scripts.download_full_drive --step-hours 1
+python -m src.run_experiment --profile thesis --step-hours 1 --rollout-steps 4 --models gnn:rollout_lam1.0
 ```
 
----
+Pliki i wyniki mają krok w nazwie, więc nie mieszają się z 3h. Przy 1h dwa kroki straty to
+tylko +2h, a prognoza +24h wymaga 24 przejść modelu zamiast 8.
 
-## 7. Roadmapa — fazy pracy
+## Ograniczenia do opisania w pracy
 
-### Faza 0 — Uporządkowanie repo ✅
+- Brak warunków brzegowych. Gdynia leży 165 km od północnej krawędzi domeny, a zachodnia
+  krawędź jest 809–1090 km od miast. Przy +24h część błędu pochodzi spoza obszaru.
+- ERA5 to reanaliza: ocena mówi o zgodności z ERA5, nie z pomiarami stacji.
+- GNN korzysta z rolloutu, a LSTM i XGBoost z modeli bezpośrednich.
 
-- [x] GCP zamiast CDS, struktura `src/` + Colab
-- [x] `config.py` multi-target
-- [x] `pyproject.toml`, `src/__init__.py`
+## Do zrobienia
 
-### Faza 1 — Preprocessing ✅
+- [ ] Pełne pobranie danych na Drive
+- [ ] Profil `dev`: `lr`, `hidden`, graf `8` czy `multiscale`
+- [ ] `--estimate`, potem `thesis`: benchmark, hipoteza, ablacja
+- [ ] Opcjonalnie: wariant Direct Multi-Horizon dla GNN
 
-- [x] `src/preprocess.py`
-- [x] Targety +1 h: t2m, msl, u10, v10
-- [x] Split 3+1+1
-- [ ] Notebook `02_preprocess.ipynb`
-
-### Faza 2 — Benchmark XGBoost ✅ (kod) / 🔲 (Colab run)
-
-- [x] Osobny model per target
-- [x] Ewaluacja test + persistence baseline → `metrics.json`
-- [ ] Notebook `03_train.ipynb` — gotowy, do uruchomienia na Colab
-- [ ] Uruchomienie end-to-end na Colab
-
-### Faza 3 — Modele grafowe / LSTM 🔲
-
-- [ ] Loader grafowy z Parquet/Zarr
-- [ ] Wektor wyjściowy [t2m, msl, u10, v10] per węzeł
-- [ ] Porównanie z XGBoost
-
-### Faza 4 — Praca magisterska 🔲
-
-Tematy z `src/konspekt.md` (IMWG vs ERA5, Big Data, redukcja szumu, GraphCast).
-
----
-
-## 8. Konwencje dla agentów AI
-
-1. **Nie wracać do CDS** jako domyślnego źródła.
-2. **5 lat, split 3+1+1** — bez zmian bez uzasadnienia.
-3. **4 targety:** t2m, msl, u10, v10; tp tylko input (chyba że `INCLUDE_TP_TARGET=True`).
-4. **Kod w `src/`**, notebooki wg `notebooks/AGENTS.md`.
-5. Stary Zarr (`era5_regional_subset.zarr` bez tp) — automatycznie invalidowany; używaj v2.
-
----
-
-## 9. Metryki sukcesu
-
-| Etap | Kryterium |
-|------|-----------|
-| Download | Zarr v2, 5 lat, tp + wszystkie zmienne surface/pressure |
-| Preprocessing | 3 Parquet, kolumny *_next, 83 cechy |
-| XGBoost | 4 modele, metrics.json, RMSE lepsze niż persistence na 2023 |
-| GNN | Ten sam split, wektor 4D na węzeł |
-
----
-
-## 10. Historia decyzji
+## Historia
 
 | Data | Decyzja |
-|------|---------|
-| 2026-08 | GCP ARCO-ERA5, GraphCast Light 13 poziomów |
-| 2026-08 | Restrukturyzacja `src/` + Colab |
-| 2026-08 | Targety: t2m + msl + u10 + v10; tp na wejściu |
-| 2026-08-17 | Pipeline end-to-end: preprocess + multi-target XGBoost |
-
----
-
-## 11. Otwarte pytania
-
-- [ ] `INCLUDE_TP_TARGET=True` — kiedy dodać tp jako 5. output?
-- [ ] Horyzont: tylko +1 h czy multi-step?
-- [ ] GNN: własna implementacja vs GraphCast/MeshGraphNet?
-
----
-
-*Ostatnia aktualizacja: 2026-08-17.*
+|---|---|
+| 2026-08 | GCP zamiast CDS API; cele t2m, msl, u10, v10 |
+| 2026-12-30 | Refaktoryzacja: lata 2018–2022, krok jako parametr, wspólna ewaluacja, GNN z rolloutem |

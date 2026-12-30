@@ -1,116 +1,31 @@
-"""PyTorch Geometric adapter for static graph weather forecasting."""
+"""Adapter GNN: pełna siatka, wejście (X_{t-1}, X_t), cele X_{t+1}..X_{t+K}."""
 
 from __future__ import annotations
 
-from typing import Literal
-
-import gc
-import numpy as np
 import torch
-import xarray as xr
-from torch.utils.data import Dataset
-from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader
 
-from config import ADAPTER_LOAD_CHUNK, PIPELINE_DTYPE
-from src.pipeline.adapters.base import BaseDatasetAdapter
+from config import GNNConfig
+from src.pipeline.adapters.base import TensorAdapter
 from src.pipeline.core import ERA5DataCore
-from src.pipeline.graph import build_grid_edge_index
+from src.pipeline.graph import build_grid_graph
 
 
-class _GNNTemporalDataset(Dataset):
-    def __init__(self, samples: list[Data]) -> None:
-        self.samples = samples
+class GNNDatasetAdapter(TensorAdapter):
+    def __init__(self, core: ERA5DataCore, cfg: GNNConfig, device: torch.device) -> None:
+        super().__init__(core, device)
+        edge_index, edge_attr = build_grid_graph(
+            core.latitudes, core.longitudes, cfg.graph_mode, cfg.radius_km, cfg.long_stride,
+        )
+        self.edge_index = torch.from_numpy(edge_index).to(device)
+        self.edge_attr = torch.from_numpy(edge_attr).to(device)
 
-    def __len__(self) -> int:
-        return len(self.samples)
+    def inputs(self, starts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dwa ostatnie stany, każdy (B, N, V)."""
+        return self.states[starts - 1], self.states[starts]
 
-    def __getitem__(self, idx: int) -> Data:
-        return self.samples[idx]
+    def target(self, starts: torch.Tensor, step: int) -> torch.Tensor:
+        return self.states[starts + step]
 
-
-class GNNDatasetAdapter(BaseDatasetAdapter):
-    """
-    Build PyG Data objects with static graph topology.
-
-    Builds samples in time chunks to limit peak RAM.
-    """
-
-    def __init__(
-        self,
-        core: ERA5DataCore,
-        horizon: int = 1,
-        graph_mode: Literal['8', 'radius'] = '8',
-        radius_km: float | None = None,
-        batch_size: int = 32,
-        shuffle: bool = True,
-        max_samples: int | None = None,
-    ) -> None:
-        super().__init__(core)
-        self.horizon = horizon
-        self.graph_mode = graph_mode
-        self.radius_km = radius_km
-        self.batch_size = batch_size
-        self.shuffle = shuffle
-        self.max_samples = max_samples
-        self._edge_index: torch.Tensor | None = None
-
-    @property
-    def edge_index(self) -> torch.Tensor:
-        if self._edge_index is None:
-            self._edge_index = build_grid_edge_index(
-                self.core.latitudes,
-                self.core.longitudes,
-                mode=self.graph_mode,
-                radius_km=self.radius_km,
-            )
-        return self._edge_index
-
-    def _node_features_from_block(
-        self,
-        block: xr.Dataset,
-        local_t: int,
-    ) -> torch.Tensor:
-        dtype = np.dtype(PIPELINE_DTYPE)
-        features = []
-        for var in self.core.variables:
-            features.append(block[var].isel(time=local_t).values.reshape(-1).astype(dtype))
-        return torch.from_numpy(np.stack(features, axis=1))
-
-    def build(self, years: list[int]) -> _GNNTemporalDataset:
-        ds = self.core.select_years(years, normalized=True)
-        n_time = ds.sizes['time']
-        if n_time <= self.horizon:
-            raise ValueError('Not enough timesteps for requested horizon.')
-
-        edge_index = self.edge_index
-        samples: list[Data] = []
-        n_samples = n_time - self.horizon
-        if self.max_samples is not None:
-            n_samples = min(n_samples, self.max_samples)
-
-        for t0 in range(0, n_time - self.horizon, ADAPTER_LOAD_CHUNK):
-            t1 = min(t0 + ADAPTER_LOAD_CHUNK, n_time - self.horizon)
-            block = ds.isel(time=slice(t0, t1 + self.horizon))
-
-            for local_t in range(t1 - t0):
-                global_t = t0 + local_t
-                if global_t >= n_samples:
-                    break
-                x = self._node_features_from_block(block, local_t)
-                y = self._node_features_from_block(block, local_t + self.horizon)
-                samples.append(Data(x=x, edge_index=edge_index, y=y))
-
-            del block
-            gc.collect()
-
-        return _GNNTemporalDataset(samples)
-
-    def get_dataloader(self, years: list[int]) -> DataLoader:
-        dataset = self.build(years)
-        return DataLoader(dataset, batch_size=self.batch_size, shuffle=self.shuffle)
-
-    def build_split(self, split: str) -> _GNNTemporalDataset:
-        from config import DATA_SPLITS
-
-        return self.build(DATA_SPLITS[split])
+    def clock(self, starts: torch.Tensor, step: int = 0) -> torch.Tensor:
+        """Cechy zegarowe chwili t+step; znane z góry, więc wolno ich użyć w rolloucie."""
+        return self.time_feats[starts + step]

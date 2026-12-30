@@ -1,73 +1,75 @@
-"""Static graph topology builders for GNN adapters."""
+"""Statyczny graf siatki lat/lon z geometrycznymi cechami krawędzi."""
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
-import torch
+
+EARTH_RADIUS_KM = 6371.0
+KM_PER_DEG = np.pi * EARTH_RADIUS_KM / 180.0
+NEIGHBORS_8 = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
+GRAPH_MODES = ('8', 'radius', 'multiscale', 'none')
 
 
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    radius = 6371.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-    return 2 * radius * math.asin(math.sqrt(a))
+def haversine_km(lat1, lon1, lat2, lon2):
+    """Odległość po ortodromie; działa na skalarach i tablicach."""
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    a = (np.sin((p2 - p1) / 2) ** 2
+         + np.cos(p1) * np.cos(p2) * np.sin(np.radians(np.subtract(lon2, lon1)) / 2) ** 2)
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(a))
 
 
-def build_grid_edge_index(
+def _grid_edges(n_lat: int, n_lon: int, stride: int) -> np.ndarray:
+    """Krawędzie do 8 sąsiadów oddalonych o `stride` oczek."""
+    i, j = np.meshgrid(np.arange(n_lat), np.arange(n_lon), indexing='ij')
+    out = []
+    for di, dj in NEIGHBORS_8:
+        ti, tj = i + di * stride, j + dj * stride
+        ok = (ti >= 0) & (ti < n_lat) & (tj >= 0) & (tj < n_lon)
+        out.append(np.stack([(i * n_lon + j)[ok], (ti * n_lon + tj)[ok]]))
+    return np.concatenate(out, axis=1)
+
+
+def build_grid_graph(
     latitudes: np.ndarray,
     longitudes: np.ndarray,
     mode: str = '8',
-    radius_km: float | None = None,
-) -> torch.Tensor:
+    radius_km: float = 60.0,
+    long_stride: int = 4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Zwraca `(edge_index, edge_attr)` dla skierowanych krawędzi u -> v.
+
+    edge_index: (2, E), wiersz 0 = nadawca u, wiersz 1 = odbiorca v.
+    edge_attr:  (E, 3) = [dystans, przesunięcie na północ, przesunięcie na wschód],
+                wszystko w km podzielone przez najdłuższą krawędź. Przesunięcie na wschód
+                zawiera cos(szerokości), czyli zbieżność południków.
+
+    Tryby: '8' (sąsiedzi), 'radius' (wszyscy w promieniu), 'multiscale' ('8' plus 8 sąsiadów
+    co `long_stride` oczek), 'none' (bez krawędzi, do ablacji).
     """
-    Build undirected edge_index for a regular lat/lon grid.
+    n_lat, n_lon = len(latitudes), len(longitudes)
+    lat, lon = (a.ravel() for a in np.meshgrid(latitudes, longitudes, indexing='ij'))
 
-    mode='8': 8-connected spatial neighbors on the grid.
-    mode='radius': connect pairs within radius_km (Haversine).
-    """
-    n_lat = len(latitudes)
-    n_lon = len(longitudes)
-
-    node_coords = []
-    for lat in latitudes:
-        for lon in longitudes:
-            node_coords.append((float(lat), float(lon)))
-
-    edges: set[tuple[int, int]] = set()
-
+    if mode == 'none':
+        return np.empty((2, 0), dtype=np.int64), np.empty((0, 3), dtype=np.float32)
     if mode == '8':
-        neighbor_offsets = [
-            (-1, 0), (1, 0), (0, -1), (0, 1),
-            (-1, -1), (-1, 1), (1, -1), (1, 1),
-        ]
-        for i_lat in range(n_lat):
-            for i_lon in range(n_lon):
-                src = i_lat * n_lon + i_lon
-                for d_lat, d_lon in neighbor_offsets:
-                    j_lat, j_lon = i_lat + d_lat, i_lon + d_lon
-                    if 0 <= j_lat < n_lat and 0 <= j_lon < n_lon:
-                        dst = j_lat * n_lon + j_lon
-                        edges.add((src, dst))
-                        edges.add((dst, src))
+        edges = _grid_edges(n_lat, n_lon, 1)
+    elif mode == 'multiscale':
+        if long_stride < 2:
+            raise ValueError('long_stride musi być >= 2.')
+        edges = np.concatenate(
+            [_grid_edges(n_lat, n_lon, 1), _grid_edges(n_lat, n_lon, long_stride)], axis=1)
     elif mode == 'radius':
-        if radius_km is None:
-            raise ValueError('radius_km is required when mode="radius".')
-        for src in range(n_nodes):
-            lat1, lon1 = node_coords[src]
-            for dst in range(src + 1, n_nodes):
-                lat2, lon2 = node_coords[dst]
-                if haversine_km(lat1, lon1, lat2, lon2) <= radius_km:
-                    edges.add((src, dst))
-                    edges.add((dst, src))
+        dist = haversine_km(lat[:, None], lon[:, None], lat[None, :], lon[None, :])
+        np.fill_diagonal(dist, np.inf)
+        edges = np.stack(np.nonzero(dist <= radius_km))
     else:
-        raise ValueError(f'Unsupported graph mode: {mode}')
+        raise ValueError(f'Nieznany tryb grafu: {mode!r}, dostępne: {GRAPH_MODES}.')
+    if edges.shape[1] == 0:
+        raise ValueError(f'Graf {mode!r} nie ma krawędzi (radius_km={radius_km}).')
 
-    if not edges:
-        raise RuntimeError('Graph construction produced zero edges.')
-
-    edge_index = torch.tensor(list(edges), dtype=torch.long).t().contiguous()
-    return edge_index
+    u, v = edges
+    dist = haversine_km(lat[u], lon[u], lat[v], lon[v])
+    north = (lat[v] - lat[u]) * KM_PER_DEG
+    east = (lon[v] - lon[u]) * KM_PER_DEG * np.cos(np.radians((lat[u] + lat[v]) / 2))
+    attr = np.stack([dist, north, east], axis=1) / dist.max()
+    return edges.astype(np.int64), attr.astype(np.float32)

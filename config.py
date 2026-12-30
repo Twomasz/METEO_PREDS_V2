@@ -1,28 +1,71 @@
-# Format: [North, West, South, East]
-# Standard ERA5 data is distributed on a 0.25° x 0.25° atmospheric grid.
-# buffer box (from Denmark to Hungary, from Germany to Belarus)
-# contains roughly 36 * 84 = 3,024 grid points.
+"""Konfiguracja projektu: dane, środowisko, profile i warianty eksperymentów.
 
-# Project Scope — 4 years: 2 train + 1 val + 1 test
-YEARS = ['2019', '2020', '2021', '2022']
+Wszystkie długości (historia, opóźnienia, horyzonty) są zapisane w GODZINACH.
+Na kroki przelicza je `hours_to_steps()`, dlatego przejście z okien 3h na 1h to zmiana
+jednego parametru: `STEP_HOURS` (albo `--step-hours 1`, albo `MASTERS_STEP_HOURS=1`).
+"""
 
-DATA_SPLITS = {
-    'train': [2019, 2020],
-    'val': [2021],
-    'test': [2022],
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+# ==========================================
+# 1. KROK CZASOWY I HORYZONTY
+# ==========================================
+STEP_HOURS = int(os.environ.get('MASTERS_STEP_HOURS', '3'))
+
+# Horyzonty raportowane w metrykach. Muszą być wielokrotnością kroku.
+HORIZONS_HOURS = (3, 6, 12, 24)
+# Checkpoint wybieramy po średniej z tych horyzontów, identycznie dla LSTM i każdego GNN.
+SELECTION_HORIZONS_HOURS = (3, 6)
+# Historia dostępna dla każdego modelu. Każdy start prognozy musi mieć ją w całości.
+HISTORY_HOURS = 24
+# Opóźnienia różnic X_t - X_{t-lag} dla miast w XGBoost. 12/18/21 to "wczoraj o tej samej
+# porze" dla horyzontów +12/+6/+3h.
+XGB_LAG_HOURS = (3, 6, 12, 18, 21, 24)
+
+
+def hours_to_steps(hours: int, step_hours: int = STEP_HOURS) -> int:
+    """Przelicza godziny na kroki; błąd, gdy nie dzielą się bez reszty."""
+    if step_hours <= 0:
+        raise ValueError(f'step_hours musi być dodatnie, jest {step_hours}.')
+    if hours % step_hours:
+        raise ValueError(f'{hours}h nie jest wielokrotnością kroku {step_hours}h.')
+    return hours // step_hours
+
+
+# ==========================================
+# 2. ZMIENNE, OBSZAR, MIASTA
+# ==========================================
+CORE_VARS = ('t2m', 'msl', 'u10', 'v10')
+STATIC_VARS = ('lsm', 'orography')  # maska ląd-morze [0-1], wysokość terenu [m]
+
+ERA5_LONG_NAMES = {
+    't2m': '2m_temperature',
+    'msl': 'mean_sea_level_pressure',
+    'u10': '10m_u_component_of_wind',
+    'v10': '10m_v_component_of_wind',
+}
+ERA5_STATIC_LONG_NAMES = {
+    'lsm': 'land_sea_mask',
+    'orography': 'geopotential_at_surface',  # dzielone przez g przy pobieraniu
 }
 
-# Extended Poland Bounding Box [North, West, South, East]
-# ~36×84 grid points — larger than tight Poland box (~24×40); uses more RAM per year.
-BOUNDING_BOX = [56, 5, 47, 26]
+# Jednostki w raportach: (nazwa, mnożnik względem ERA5). RMSE w K i w °C jest identyczne.
+REPORT_UNITS = {
+    't2m': ('K', 1.0),
+    'msl': ('hPa', 0.01),
+    'u10': ('m/s', 1.0),
+    'v10': ('m/s', 1.0),
+}
 
-# Optional tighter box for download only. None = use BOUNDING_BOX.
-# Poland-focused box covering Kraków, Wrocław, Poznań, Warszawa, Trójmiasto.
-DOWNLOAD_BOUNDING_BOX = [55, 14, 49, 24]
+# [North, West, South, East], siatka 0.25° -> 37 x 85 = 3145 węzłów
+BOUNDING_BOX = (56, 5, 47, 26)
 
-# ==========================================
-# Target cities — model outputs at nearest ERA5 grid points
-# ==========================================
 TARGET_CITIES = {
     'krakow': {'name': 'Kraków', 'lat': 50.06, 'lon': 19.94},
     'wroclaw': {'name': 'Wrocław', 'lat': 51.11, 'lon': 17.04},
@@ -31,124 +74,194 @@ TARGET_CITIES = {
     'gdynia': {'name': 'Gdynia', 'lat': 54.52, 'lon': 18.53},
 }
 
-# Use city points for y (outputs); X still uses full regional grid unless changed.
-USE_CITY_OUTPUTS = True
 
-DATA_DIR = '/content/drive/MyDrive/masters/data/gcp'
+# ==========================================
+# 3. ZBIORY DANYCH
+# ==========================================
+@dataclass(frozen=True)
+class DatasetSpec:
+    """Zakres czasu na dysku i podział na splity (lata są rozłączne)."""
 
-# ERA5 long name → xarray short name
-VAR_ALIASES = {
-    '2m_temperature': 't2m',
-    'mean_sea_level_pressure': 'msl',
-    '10m_u_component_of_wind': 'u10',
-    '10m_v_component_of_wind': 'v10',
-    'total_precipitation': 'tp',
+    name: str
+    periods: tuple[tuple[str, str], ...]  # daty [start, koniec] włącznie
+    splits: dict[str, tuple[int, ...]]
+
+    def store_name(self, step_hours: int) -> str:
+        return f'era5_{self.name}_{step_hours}h.zarr'
+
+    def tar_name(self, step_hours: int) -> str:
+        return f'era5_{self.name}_{step_hours}h.tar'
+
+    def scaler_name(self, step_hours: int) -> str:
+        return f'era5_{self.name}_{step_hours}h_scalers.json'
+
+
+DATASETS = {
+    'core_4var': DatasetSpec(
+        name='core_4var',
+        periods=(('2018-01-01', '2022-12-31'),),
+        splits={'train': (2018, 2019, 2020), 'val': (2021,), 'test': (2022,)},
+    ),
+    # Mikro-wycinek do profilu smoke: te same zmienne i pełna siatka.
+    'sample': DatasetSpec(
+        name='sample',
+        periods=(
+            ('2020-06-01', '2020-06-10'),
+            ('2021-06-01', '2021-06-10'),
+            ('2022-06-01', '2022-06-10'),
+        ),
+        splits={'train': (2020,), 'val': (2021,), 'test': (2022,)},
+    ),
 }
 
-# Output targets (+1 h forecast per graph node)
-BASE_TARGET_VARS = ['t2m', 'msl', 'u10', 'v10']
-INCLUDE_TP_TARGET = False  # set True to add tp as 5th output
-TARGET_VARS = BASE_TARGET_VARS + (['tp'] if INCLUDE_TP_TARGET else [])
-
-FORECAST_HORIZON_HOURS = 1
-TARGET_SUFFIX = '_next'
-
-META_COLS = ['time', 'latitude', 'longitude', 'year']
-
-# Local Zarr cache (v2 includes total_precipitation)
-ZARR_STORE_NAME = 'era5_regional_subset_v2.zarr'
-
-# ==========================================
-# 1. SURFACE PARAMETERS (reanalysis-era5-single-levels)
-# ==========================================
-SURFACE_PARAMS = [
-    '2m_temperature',
-    '10m_u_component_of_wind',
-    '10m_v_component_of_wind',
-    'mean_sea_level_pressure',
-    'total_precipitation',
-]
-
-# ==========================================
-# 2. PRESSURE PARAMETERS (reanalysis-era5-pressure-levels)
-# ==========================================
-PRESSURE_PARAMS = [
-    'temperature',
-    'u_component_of_wind',
-    'v_component_of_wind',
-    'geopotential',
-    'specific_humidity',
-    'vertical_velocity',
-]
-
-# ==========================================
-# 3. PRESSURE LEVELS (The 4th Dimension: Height)
-# ==========================================
-# Full ERA5 stack (13 levels) — reference only
-_PRESSURE_LEVELS_FULL = [
-    '50', '100', '150', '200', '250', '300', '400', '500', '600', '700', '850', '925', '1000',
-]
-# Every second level → 7 layers (50, 150, 250, 300, 500, 700, 925 hPa)
-PRESSURE_LEVELS = _PRESSURE_LEVELS_FULL[::2]
-
-# 5 surface + (6 * 7) pressure = 47 features per geographic point at time t
-INPUT_FEATURE_SHAPE = len(SURFACE_PARAMS) + (len(PRESSURE_PARAMS) * len(PRESSURE_LEVELS))
-
-# ==========================================
-# 4. PIPELINE CORE — 4 surface variables (spatio-temporal adapters)
-# ==========================================
-
-# WeatherBench2 V2 — fast metadata open (~3–15s). Partial 2023 only (through ~Jan 10).
-GCP_ZARR_URL = 'gs://weatherbench2/datasets/era5/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr'
-# Full 2023 test year → switch back to ARCO-ERA5 V3 (slower open, complete coverage):
-# GCP_ZARR_URL = 'gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3'
-
-# Optional A/B test: WeatherBench2 Zarr-V2 with consolidated metadata (~3s open).
-# To test, set: GCP_ZARR_URL = WEATHERBENCH2_ZARR_URL
-WEATHERBENCH2_ZARR_URL = (
-    'gs://weatherbench2/datasets/era5/1959-2022-full_37-1h-0p25deg-chunk-1.zarr'
+# WeatherBench2: jeden obiekt = cały glob, jedna godzina, jedna zmienna (~2.8 MB).
+GCP_ZARR_URL = (
+    'gs://weatherbench2/datasets/era5/1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr'
 )
-# Newer WB2 hourly store (through 2023): 1959-2023_01_10-full_37-1h-0p25deg-chunk-1.zarr
-
-# gcsfs options — critical for ARCO-ERA5 V3 to avoid OOM from listings_cache
 GCS_STORAGE_OPTIONS = {
     'token': 'anon',
     'skip_instance_cache': True,
     'use_listings_cache': False,
 }
+DOWNLOAD_CONCURRENCY = 32
 
-CORE_ERA5_LONG_NAMES = [
-    '2m_temperature',
-    'mean_sea_level_pressure',
-    '10m_u_component_of_wind',
-    '10m_v_component_of_wind',
-]
-
-CORE_VARS = ['t2m', 'msl', 'u10', 'v10']
-CORE_ZARR_STORE_NAME = 'era5_core_4var.zarr'
-SCALER_FILE_NAME = 'era5_core_scalers.json'
-
-TRAIN_YEARS = DATA_SPLITS['train']
-VAL_YEARS = DATA_SPLITS['val']
-TEST_YEARS = DATA_SPLITS['test']
 
 # ==========================================
-# 5. MEMORY / COLAB TUNING
+# 4. ŚRODOWISKO (local / colab)
 # ==========================================
-# Colab free tier (~12 GB RAM)
-ZARR_TIME_CHUNK = 168
-DOWNLOAD_TEMPORAL_STRIDE = 3    # subsample at download (co 3h)
-# Limit parallel GCS HTTP requests during download (Dask thread pool)
-DOWNLOAD_DASK_SCHEDULER = 'threads'   # 'single-threaded' = safest, slowest
-DOWNLOAD_DASK_NUM_WORKERS = 2
-DOWNLOAD_LOG_TO_FILE = True           # also write DATA_DIR/download.log
-ADAPTER_LOAD_CHUNK = 336
-PIPELINE_DTYPE = 'float32'
-TEMPORAL_STRIDE = DOWNLOAD_TEMPORAL_STRIDE
+@dataclass(frozen=True)
+class Environment:
+    mode: str
+    data_dir: Path      # skąd czyta trening (szybki dysk)
+    storage_dir: Path   # trwały magazyn danych (.tar, scalery, części miesięczne)
+    results_dir: Path   # checkpointy i metryki
+    default_dataset: str
 
 
-def target_column(var: str) -> str:
-    return f'{var}{TARGET_SUFFIX}'
+def resolve_environment(mode: str | None = None) -> Environment:
+    """`auto` wykrywa Colab po katalogu /content; można wymusić przez MASTERS_ENV."""
+    mode = mode or os.environ.get('MASTERS_ENV', 'auto')
+    if mode == 'auto':
+        mode = 'colab' if os.path.isdir('/content') else 'local'
+    if mode == 'local':
+        data = ROOT / 'data_local'
+        return Environment('local', data, data, ROOT / 'results_local', 'sample')
+    if mode == 'colab':
+        drive = Path(os.environ.get('MASTERS_DRIVE_DIR', '/content/drive/MyDrive/masters'))
+        return Environment(
+            'colab', Path('/content/local_data'), drive / 'data' / 'gcp',
+            drive / 'results', 'core_4var',
+        )
+    raise ValueError(f'Nieznane środowisko: {mode!r} (auto | local | colab).')
 
 
-ALL_TARGET_COLS = [target_column(v) for v in TARGET_VARS]
+# ==========================================
+# 5. PROFILE SKALI
+# ==========================================
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    epochs: int
+    patience: int
+    seeds: tuple[int, ...]
+    num_boost_round: int
+    eval_split: str
+    # Podzbiór lat treningowych; None = wszystkie lata ze splitu train.
+    train_years: tuple[int, ...] | None = None
+    # Limit startów na split (równomiernie po czasie); None = wszystkie.
+    max_samples: int | None = None
+    # Limit startów na epokę dla LSTM i GNN (losowany co epokę); None = wszystkie.
+    samples_per_epoch: int | None = None
+    # Walidacja po epoce liczona na co n-tym starcie. 5 jest względnie pierwsze z 8 i 24,
+    # więc podzbiór zawiera wszystkie pory doby przy kroku 3h i 1h.
+    val_every: int = 5
+
+
+PROFILES = {
+    'smoke': Profile(
+        name='smoke', epochs=2, patience=2, seeds=(42,), num_boost_round=10,
+        eval_split='test', max_samples=48, val_every=1,
+    ),
+    # Dobór hiperparametrów: ocena WYŁĄCZNIE na 2021, rok 2022 pozostaje nietknięty.
+    'dev': Profile(
+        name='dev', epochs=25, patience=8, seeds=(42,), num_boost_round=300,
+        eval_split='val', train_years=(2019, 2020), samples_per_epoch=2048,
+    ),
+    'thesis': Profile(
+        name='thesis', epochs=60, patience=12, seeds=(42, 123, 456), num_boost_round=500,
+        eval_split='test', samples_per_epoch=3072,
+    ),
+}
+
+
+# ==========================================
+# 6. MODELE
+# ==========================================
+@dataclass(frozen=True)
+class GNNConfig:
+    graph_mode: str = '8'          # '8' | 'radius' | 'multiscale' | 'none'
+    radius_km: float = 60.0        # tylko dla 'radius'
+    long_stride: int = 4           # tylko dla 'multiscale'
+    hidden: int = 64
+    layers: int = 5
+    rollout_steps: int = 1         # liczba kroków K w funkcji straty
+    lam: float = 0.0               # waga każdego kroku po pierwszym
+    lam_warmup_epochs: int = 0     # przez tyle epok lambda = 0
+    batch_size: int = 16
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+
+
+@dataclass(frozen=True)
+class LSTMConfig:
+    hidden: int = 128
+    layers: int = 2
+    random_nodes: int = 27         # losowe węzły siatki dokładane do 5 miast
+    batch_size: int = 64           # liczba startów; próbek = batch_size * (5 + random_nodes)
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+
+
+@dataclass(frozen=True)
+class XGBConfig:
+    max_depth: int = 6
+    learning_rate: float = 0.1
+    subsample: float = 0.8
+    colsample_bytree: float = 0.5
+    early_stopping_rounds: int = 20
+
+
+GNN_BASE = GNNConfig()
+GNN_VARIANTS = {
+    '1step': GNN_BASE,
+    'rollout_lam0.5': replace(GNN_BASE, rollout_steps=2, lam=0.5),
+    'rollout_lam1.0': replace(GNN_BASE, rollout_steps=2, lam=1.0),
+    'rollout_lam1.0_curr': replace(GNN_BASE, rollout_steps=2, lam=1.0, lam_warmup_epochs=5),
+    'graph_8': replace(GNN_BASE, graph_mode='8'),
+    'graph_none': replace(GNN_BASE, graph_mode='none'),
+    'graph_radius': replace(GNN_BASE, graph_mode='radius'),
+    'graph_multiscale': replace(GNN_BASE, graph_mode='multiscale'),
+}
+
+# Zestawy biegów: `model` albo `gnn:wariant`.
+SUITES = {
+    # Rollout bez rozgrzewki: przy 2 epokach wariant `_curr` nigdy nie włączyłby drugiego kroku.
+    'smoke': ('persistence', 'xgboost', 'lstm', 'gnn:1step', 'gnn:rollout_lam1.0',
+              'gnn:graph_none', 'gnn:graph_multiscale'),
+    'benchmark': ('persistence', 'xgboost', 'lstm', 'gnn:1step'),
+    'hypothesis': ('persistence', 'gnn:1step', 'gnn:rollout_lam1.0', 'gnn:rollout_lam1.0_curr'),
+    # Wariant z grafem bazowym to po prostu 'gnn:1step', więc go nie powtarzamy.
+    'ablation': ('gnn:1step',) + tuple(
+        f'gnn:graph_{m}' for m in ('8', 'none', 'radius', 'multiscale')
+        if m != GNN_BASE.graph_mode
+    ),
+}
+
+# ==========================================
+# 7. REZERWA: poziomy ciśnienia (NIEUŻYWANE, model ma tylko zmienne powierzchniowe)
+# ==========================================
+RESERVED_PRESSURE_PARAMS = (
+    'temperature', 'u_component_of_wind', 'v_component_of_wind',
+    'geopotential', 'specific_humidity', 'vertical_velocity',
+)
+RESERVED_PRESSURE_LEVELS = (50, 150, 250, 300, 500, 700, 925)

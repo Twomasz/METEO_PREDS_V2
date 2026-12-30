@@ -1,8 +1,13 @@
 .idea
 *.zip
 /data/
+/data_local/
+/results_local/
 /logs
 /venv
+
+# custom patter in the folders to ignore
+ignore/
 
 # ignore pycache
 __pycache__/

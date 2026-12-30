@@ -1,81 +1,43 @@
-"""LSTM sequence adapter with sliding temporal windows."""
+"""Adapter LSTM: historia pojedynczego węzła, bez informacji od sąsiadów."""
 
 from __future__ import annotations
 
-import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
 
-from src.pipeline.adapters.base import BaseDatasetAdapter
+from config import HISTORY_HOURS, HORIZONS_HOURS, hours_to_steps
+from src.pipeline.adapters.base import TensorAdapter
 from src.pipeline.core import ERA5DataCore
-from src.pipeline.memory import flatten_timeseries_chunked, free_arrays
 
 
-class _LSTMSequenceDataset(Dataset):
-    def __init__(self, sequences: np.ndarray, targets: np.ndarray) -> None:
-        self.sequences = torch.from_numpy(sequences)
-        self.targets = torch.from_numpy(targets)
+class LSTMDatasetAdapter(TensorAdapter):
+    """Sekwencja obejmuje chwile t-24h..t włącznie, czyli 9 kroków przy 3h i 25 przy 1h."""
 
-    def __len__(self) -> int:
-        return len(self.sequences)
+    n_features = 16  # stan (4), stan względem chwili t (4), zegar (4), cechy stałe (4)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.sequences[idx], self.targets[idx]
+    def __init__(self, core: ERA5DataCore, device: torch.device) -> None:
+        super().__init__(core, device)
+        history = hours_to_steps(HISTORY_HOURS, core.step_hours)
+        self.offsets = torch.arange(-history, 1, device=device)
+        self.horizon_steps = torch.tensor(
+            [hours_to_steps(h, core.step_hours) for h in HORIZONS_HOURS], device=device)
+        self.step_scale = self.delta_scale(core.step_hours)
+        self.horizon_scale = torch.stack([self.delta_scale(h) for h in HORIZONS_HOURS])  # (H, V)
 
+    def inputs(self, starts: torch.Tensor, nodes: torch.Tensor) -> torch.Tensor:
+        """(B * M, L, F) dla B startów i M węzłów."""
+        t = starts[:, None] + self.offsets                       # (B, L)
+        x = self.states[t[:, :, None], nodes[None, None, :]]     # (B, L, M, V)
+        relative = (x - x[:, -1:]) / self.step_scale
+        b, length, m, _ = x.shape
+        clock = self.time_feats[t][:, :, None, :].expand(b, length, m, -1)
+        static = self.static[nodes][None, None].expand(b, length, m, -1)
+        feats = torch.cat([x, relative, clock, static], dim=-1)
+        return feats.permute(0, 2, 1, 3).reshape(b * m, length, self.n_features)
 
-class LSTMDataLoaderAdapter(BaseDatasetAdapter):
-    """
-    Build 3D sequences: (batch, seq_len, features).
-
-    Each timestep feature vector = flattened (vars x grid).
-    Target = flattened vector at T + seq_len.
-    """
-
-    def __init__(
-        self,
-        core: ERA5DataCore,
-        seq_len: int = 12,
-        batch_size: int = 32,
-        shuffle: bool = True,
-    ) -> None:
-        super().__init__(core)
-        self.seq_len = seq_len
-        self.batch_size = batch_size
-        self.shuffle = shuffle
-
-    def _build_sequences(self, flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        n_time = flat.shape[0]
-        if n_time <= self.seq_len:
-            raise ValueError('Not enough timesteps for requested seq_len.')
-
-        n_samples = n_time - self.seq_len
-        n_features = flat.shape[1]
-        sequences = np.empty((n_samples, self.seq_len, n_features), dtype=flat.dtype)
-        targets = np.empty((n_samples, n_features), dtype=flat.dtype)
-
-        for i in range(n_samples):
-            sequences[i] = flat[i:i + self.seq_len]
-            targets[i] = flat[i + self.seq_len]
-
-        return sequences, targets
-
-    def build(self, years: list[int]) -> _LSTMSequenceDataset:
-        ds = self.core.select_years(years, normalized=True)
-        flat, _ = flatten_timeseries_chunked(ds, self.core.variables)
-        x, y = self._build_sequences(flat)
-        free_arrays(flat)
-        return _LSTMSequenceDataset(x, y)
-
-    def get_dataloader(self, years: list[int]) -> DataLoader:
-        dataset = self.build(years)
-        return DataLoader(
-            dataset,
-            batch_size=self.batch_size,
-            shuffle=self.shuffle,
-            drop_last=False,
-        )
-
-    def build_split(self, split: str) -> _LSTMSequenceDataset:
-        from config import DATA_SPLITS
-
-        return self.build(DATA_SPLITS[split])
+    def targets(self, starts: torch.Tensor, nodes: torch.Tensor) -> torch.Tensor:
+        """(B * M, H, V): przyrosty podzielone przez typowy przyrost danego horyzontu."""
+        t = starts[:, None] + self.horizon_steps
+        future = self.states[t[:, :, None], nodes[None, None, :]]        # (B, H, M, V)
+        now = self.states[starts[:, None], nodes[None, :]][:, None]      # (B, 1, M, V)
+        delta = (future - now) / self.horizon_scale[None, :, None, :]
+        return delta.permute(0, 2, 1, 3).reshape(-1, len(self.horizon_steps), delta.shape[-1])

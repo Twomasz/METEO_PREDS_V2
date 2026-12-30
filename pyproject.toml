@@ -1,20 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "masters"
-version = "0.2.0"
-description = "ERA5 spatio-temporal ML pipeline — XGBoost, LSTM, GNN adapters"
-readme = "README.md"
-requires-python = ">=3.12"
+version = "0.3.0"
+description = "ERA5 short-term forecasting benchmark: persistence, XGBoost, LSTM, GNN"
+requires-python = ">=3.11"
 dependencies = [
-    "xarray",
-    "zarr",
-    "dask",
-    "distributed",
-    "gcsfs",
-    "pyarrow",
-    "xgboost",
-    "netcdf4",
     "numpy",
     "pandas",
+    "xarray",
+    "zarr>=3",
+    "xgboost>=2.1",
     "torch",
-    "torch-geometric",
+    "matplotlib",
 ]
+
+[project.optional-dependencies]
+# Potrzebne tylko do pobierania danych z GCP, nigdy do treningu.
+download = ["gcsfs"]
+dev = ["pytest"]
+
+[tool.setuptools]
+py-modules = ["config"]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

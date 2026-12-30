@@ -1,86 +1,49 @@
-"""XGBoost tabular adapter — one row per timestep, flattened spatial grid."""
+"""Adapter XGBoost: wiersz = jeden start, kolumny = pełne pole z chwili t i historia miast."""
 
 from __future__ import annotations
 
-from typing import Literal
-
 import numpy as np
-import pandas as pd
 
-from config import USE_CITY_OUTPUTS
-from src.pipeline.adapters.base import BaseDatasetAdapter
-from src.pipeline.cities import city_column_indices_for_grid
+from config import XGB_LAG_HOURS, hours_to_steps
 from src.pipeline.core import ERA5DataCore
-from src.pipeline.memory import flatten_timeseries_chunked, free_arrays, select_target_columns
+from src.pipeline.windows import time_features
 
 
-class XGBoostDatasetAdapter(BaseDatasetAdapter):
-    """
-    Flatten (time, lat, lon, vars) into 2D tabular arrays.
+class XGBoostDatasetAdapter:
+    def __init__(self, core: ERA5DataCore) -> None:
+        self.core = core
 
-    Row = timestep T.
-    Columns = all variable-grid combinations, e.g. t2m_52.00_15.00.
-    Target = flattened vector at T + horizon.
+    def features(self, starts: np.ndarray) -> np.ndarray:
+        """(S, N*V + 4 + lagi*miasta*V). Macierz nie zależy od celu, więc budujemy ją raz."""
+        core, n = self.core, len(starts)
+        grid = core.num_grid_points * len(core.variables)
+        n_city = len(core.city_nodes) * len(core.variables)
+        x = np.empty((n, grid + 4 + n_city * len(XGB_LAG_HOURS)), dtype='float32')
+        for i, t in enumerate(starts):
+            x[i, :grid] = core.normalized[t].T.ravel()  # kolejność: zmienna, potem węzeł
+        x[:, grid:grid + 4] = time_features(core.times[starts])
+        now = core.normalized[starts][:, core.city_nodes]
+        col = grid + 4
+        for lag in XGB_LAG_HOURS:
+            past = core.normalized[starts - hours_to_steps(lag, core.step_hours)]
+            x[:, col:col + n_city] = (now - past[:, core.city_nodes]).reshape(n, n_city)
+            col += n_city
+        return x
 
-    When USE_CITY_OUTPUTS=True (config), y uses only nearest grid cells
-    for TARGET_CITIES (e.g. 5 cities × 1 variable), while X keeps the full grid.
-    """
+    def feature_names(self) -> list[str]:
+        core = self.core
+        names = [f'{v}_{lat:.2f}_{lon:.2f}'
+                 for v in core.variables for lat, lon in core.node_coords]
+        names += ['hour_sin', 'hour_cos', 'year_sin', 'year_cos']
+        names += [f'd{lag}h_{p.key}_{v}'
+                  for lag in XGB_LAG_HOURS for p in core.city_points for v in core.variables]
+        return names
 
-    def __init__(
-        self,
-        core: ERA5DataCore,
-        target_var: str | None = None,
-        horizon: int = 1,
-    ) -> None:
-        super().__init__(core)
-        self.target_var = target_var
-        self.horizon = horizon
-
-    def build(self, years: list[int]) -> tuple[np.ndarray, np.ndarray, list[str]]:
-        ds = self.core.select_years(years, normalized=True)
-        flat, feature_names = flatten_timeseries_chunked(ds, self.core.variables)
-
-        if flat.shape[0] <= self.horizon:
-            raise ValueError('Not enough timesteps to build targets for given horizon.')
-
-        x = flat[:-self.horizon]
-        y, y_names = select_target_columns(
-            flat[self.horizon:],
-            list(self.core.variables),
-            feature_names,
-            target_var=self.target_var,
-            city_points=self.core.city_points if USE_CITY_OUTPUTS else None,
-            n_lat=ds.sizes['latitude'],
-            n_lon=ds.sizes['longitude'],
-        )
-        free_arrays(flat)
-        return x, y, feature_names
-
-    def to_dataframe(self, years: list[int]) -> tuple[pd.DataFrame, pd.DataFrame]:
-        x, y, feature_names = self.build(years)
-        x_df = pd.DataFrame(x, columns=feature_names)
-        if USE_CITY_OUTPUTS:
-            _, y_names = city_column_indices_for_grid(
-                list(self.core.variables),
-                self.core.city_points,
-                len(self.core.latitudes),
-                len(self.core.longitudes),
-                target_var=self.target_var,
-            )
-        elif self.target_var is None:
-            y_names = feature_names
-        else:
-            y_names = [
-                name for name in feature_names
-                if name.startswith(f'{self.target_var}_')
-            ]
-        y_df = pd.DataFrame(y, columns=y_names)
-        return x_df, y_df
-
-    def build_split(
-        self,
-        split: Literal['train', 'val', 'test'],
-    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
-        from config import DATA_SPLITS
-
-        return self.build(DATA_SPLITS[split])
+    def target(self, starts: np.ndarray, var: str, horizon_hours: int) -> np.ndarray:
+        """(S, miasta): przyrost podzielony przez typowy przyrost tego horyzontu."""
+        core = self.core
+        v = core.variables.index(var)
+        k = hours_to_steps(horizon_hours, core.step_hours)
+        nodes = core.city_nodes
+        delta = core.states[starts + k][:, nodes, v] - core.states[starts][:, nodes, v]
+        return (delta / core.scalers.delta_std[horizon_hours][v]).astype('float32')

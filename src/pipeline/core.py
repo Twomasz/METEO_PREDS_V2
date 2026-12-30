@@ -1,229 +1,138 @@
-"""Core ERA5 data pipeline: download, cache, normalize."""
+"""ERA5DataCore: jeden ciągły tensor stanów (T, N, V), skalery i punkty miast."""
 
 from __future__ import annotations
 
-import gc
-import os
-import shutil
-from typing import Sequence
+from functools import cached_property
+from pathlib import Path
 
 import numpy as np
 import xarray as xr
 
 from config import (
     BOUNDING_BOX,
-    CORE_ERA5_LONG_NAMES,
     CORE_VARS,
-    CORE_ZARR_STORE_NAME,
-    DATA_DIR,
-    DOWNLOAD_TEMPORAL_STRIDE,
-    GCP_ZARR_URL,
-    SCALER_FILE_NAME,
+    HORIZONS_HOURS,
+    STATIC_VARS,
+    STEP_HOURS,
     TARGET_CITIES,
-    TEMPORAL_STRIDE,
-    TRAIN_YEARS,
-    USE_CITY_OUTPUTS,
-    VAR_ALIASES,
-    YEARS,
+    DatasetSpec,
+    Environment,
+    hours_to_steps,
 )
 from src.pipeline.cities import CityGridPoint, resolve_city_grid_points
-from src.pipeline.download import cache_is_valid, download_era5_subset, read_cache_stride
 from src.pipeline.scalers import ScalerStore
+from src.pipeline.storage import stage_data_to_local_ssd, validate_dataset
 
 
 class ERA5DataCore:
-    """
-    Central data core for spatio-temporal ERA5 workflows.
+    """Wspólne źródło danych dla wszystkich modeli. Czyta wyłącznie z dysku.
 
-    Download: month-by-month stream via pipeline/download.py (no .load(), gcsfs cache off).
+    Węzły są spłaszczone wierszami: `node = lat_idx * n_lon + lon_idx`.
     """
 
     def __init__(
         self,
-        data_dir: str = DATA_DIR,
-        zarr_name: str = CORE_ZARR_STORE_NAME,
-        variables: Sequence[str] | None = None,
-        years: Sequence[str] | None = None,
-        bounding_box: Sequence[float] | None = None,
-        gcp_url: str = GCP_ZARR_URL,
-        temporal_stride: int = TEMPORAL_STRIDE,
+        zarr_path: Path,
+        spec: DatasetSpec,
+        step_hours: int = STEP_HOURS,
+        bounding_box=BOUNDING_BOX,
     ) -> None:
-        self.data_dir = data_dir
-        self.zarr_name = zarr_name
-        self.variables = list(variables or CORE_VARS)
-        self.years = list(years or YEARS)
-        self.bounding_box = list(bounding_box or BOUNDING_BOX)
-        self.gcp_url = gcp_url
-        self.temporal_stride = max(1, temporal_stride)
-        self.scalers = ScalerStore()
-        self._dataset: xr.Dataset | None = None
-        self._cache_stride: int = 1
-        self._city_points: list[CityGridPoint] | None = None
+        self.spec = spec
+        self.step_hours = step_hours
+        self.variables = tuple(CORE_VARS)
+        with xr.open_zarr(zarr_path, chunks=None) as ds:
+            validate_dataset(ds, spec, step_hours, bounding_box)
+            self.times = ds.time.values.astype('datetime64[ns]')
+            self.latitudes = ds.latitude.values.astype('float64')
+            self.longitudes = ds.longitude.values.astype('float64')
+            n = len(self.latitudes) * len(self.longitudes)
+            self.states = np.empty((len(self.times), n, len(self.variables)), dtype='float32')
+            for i, var in enumerate(self.variables):
+                self.states[..., i] = ds[var].values.reshape(len(self.times), n)
+            self.static_fields = {v: ds[v].values.reshape(n) for v in STATIC_VARS}
+        self._scalers: ScalerStore | None = None
 
+    @classmethod
+    def from_environment(
+        cls, env: Environment, spec: DatasetSpec, step_hours: int = STEP_HOURS,
+    ) -> ERA5DataCore:
+        """Przygotowuje dane (staging w Colabie) i wczytuje zapisane skalery."""
+        core = cls(stage_data_to_local_ssd(env, spec, step_hours), spec, step_hours)
+        path = env.storage_dir / spec.scaler_name(step_hours)
+        if path.exists():
+            scalers = ScalerStore.load(path)
+            if (scalers.train_years == tuple(spec.splits['train'])
+                    and scalers.step_hours == step_hours
+                    and scalers.variables == core.variables
+                    and set(scalers.delta_std) == set(core.delta_hours)):
+                core._scalers = scalers
+        if core._scalers is None:
+            core.fit_scalers()
+            core.scalers.save(path)
+        return core
+
+    # --- skalery ---
     @property
-    def zarr_path(self) -> str:
-        return os.path.join(self.data_dir, self.zarr_name)
+    def delta_hours(self) -> tuple[int, ...]:
+        return tuple(sorted({self.step_hours, *HORIZONS_HOURS}))
 
-    @property
-    def scaler_path(self) -> str:
-        return os.path.join(self.data_dir, SCALER_FILE_NAME)
-
-    def _long_names(self) -> list[str]:
-        short_to_long = {short: long for long, short in VAR_ALIASES.items()}
-        return [short_to_long[var] for var in self.variables]
-
-    def _open_local_zarr(self) -> xr.Dataset:
-        self._cache_stride = read_cache_stride(self.zarr_path)
-        # Use on-disk time chunks; only materialize full lat/lon per time slice.
-        # Forcing time=168 misaligns with month-sized chunks written at download.
-        return xr.open_zarr(
-            self.zarr_path,
-            chunks={'latitude': -1, 'longitude': -1},
+    def fit_scalers(self) -> ScalerStore:
+        years = tuple(self.spec.splits['train'])
+        for hours in self.delta_hours:
+            hours_to_steps(hours, self.step_hours)
+        self._scalers = ScalerStore.fit(
+            self.states, self.times, np.isin(self.years, years), self.variables,
+            years, self.step_hours, self.delta_hours,
         )
+        return self._scalers
 
-    def _cache_is_valid(self) -> bool:
-        return cache_is_valid(self.zarr_path, self.variables)
-
-    def _ensure_scalers(self) -> None:
-        if self.scalers.is_fitted:
-            return
-        if os.path.exists(self.scaler_path):
-            self.load_scalers()
-        else:
+    @property
+    def scalers(self) -> ScalerStore:
+        if self._scalers is None:
             self.fit_scalers()
+        return self._scalers
 
-    def download_and_cache(self, force: bool = False) -> xr.Dataset:
-        """
-        Download regional subset from GCP to local Zarr (low-memory path).
+    @cached_property
+    def normalized(self) -> np.ndarray:
+        """Stany Z-score (T, N, V) w float32, liczone blokami."""
+        out = np.empty_like(self.states)
+        for t0 in range(0, len(out), 512):
+            out[t0:t0 + 512] = self.scalers.transform(self.states[t0:t0 + 512])
+        return out
 
-        Runs month-by-month streaming (see pipeline/download.py).
-        Logs active GCP URL and supports WEATHERBENCH2_ZARR_URL A/B test via config.
-        """
-        os.makedirs(self.data_dir, exist_ok=True)
-
-        if not force and self._cache_is_valid():
-            return self.load()
-
-        if force and os.path.exists(self.zarr_path):
-            shutil.rmtree(self.zarr_path)
-
-        download_era5_subset(
-            zarr_path=self.zarr_path,
-            variables=self.variables,
-            long_names=self._long_names(),
-            years=self.years,
-            bounding_box=self.bounding_box,
-            gcp_url=self.gcp_url,
-            temporal_stride=DOWNLOAD_TEMPORAL_STRIDE,
-            resume=not force,
-        )
-
-        self._dataset = self._open_local_zarr()
-        gc.collect()
-        return self._dataset
-
-    def load(self) -> xr.Dataset:
-        if not os.path.exists(self.zarr_path):
-            raise FileNotFoundError(
-                f'Local cache not found at {self.zarr_path}. '
-                'Run download_and_cache() first (see notebooks/01_download.ipynb).'
-            )
-        self._dataset = self._open_local_zarr()
-        return self._dataset
-
-    def fit_scalers(self, train_years: Sequence[int] | None = None) -> ScalerStore:
-        ds = self._dataset if self._dataset is not None else self.load()
-        years = list(train_years or TRAIN_YEARS)
-        ds_train = ds.sel(time=ds.time.dt.year.isin(years))
-
-        print(f'Fitting scalers on years {years} (cache stride={self._cache_stride})...')
-        self.scalers.fit_dataset(ds_train, self.variables)
-        self.scalers.save(self.scaler_path, train_years=years)
-        print(f'Scalers saved to {self.scaler_path}')
-        return self.scalers
-
-    def ensure_scalers_for_training(self, train_years: Sequence[int] | None = None) -> ScalerStore:
-        """Load scalers or refit when missing / train split changed."""
-        years = list(train_years or TRAIN_YEARS)
-        if os.path.exists(self.scaler_path):
-            fitted = self.scalers.fitted_train_years(self.scaler_path)
-            if fitted is not None and fitted != years:
-                print(
-                    f'Scaler train years {fitted} != config {years} — refitting scalers.'
-                )
-                return self.fit_scalers(train_years=years)
-            self.load_scalers()
-            return self.scalers
-        return self.fit_scalers(train_years=years)
-
-    def load_scalers(self) -> ScalerStore:
-        if not os.path.exists(self.scaler_path):
-            raise FileNotFoundError(
-                f'Scaler file not found at {self.scaler_path}. Call fit_scalers() first.'
-            )
-        self.scalers.load(self.scaler_path)
-        return self.scalers
-
-    def normalize(self, ds: xr.Dataset | None = None) -> xr.Dataset:
-        self._ensure_scalers()
-        source = ds if ds is not None else (self._dataset if self._dataset is not None else self.load())
-        return self.scalers.normalize_lazy(source, self.variables)
-
-    def get_normalized(self) -> xr.Dataset:
-        return self.normalize()
-
-    def inverse_transform(self, values: np.ndarray, var: str) -> np.ndarray:
-        self._ensure_scalers()
-        return self.scalers.inverse_transform_array(values, var)
-
-    def select_years(
-        self,
-        years: Sequence[int],
-        normalized: bool = True,
-        temporal_stride: int | None = None,
-    ) -> xr.Dataset:
-        ds = self._dataset if self._dataset is not None else self.load()
-        ds = ds.sel(time=ds.time.dt.year.isin(list(years)))
-
-        # Stride already applied at download — do not subsample twice.
-        stride = self.temporal_stride if temporal_stride is None else temporal_stride
-        if stride > 1 and self._cache_stride == 1:
-            ds = ds.isel(time=slice(None, None, stride))
-
-        if normalized:
-            self._ensure_scalers()
-            ds = self.scalers.normalize_lazy(ds, self.variables)
-        return ds
-
-    @property
-    def latitudes(self) -> np.ndarray:
-        ds = self._dataset if self._dataset is not None else self.load()
-        return ds.latitude.values
-
-    @property
-    def longitudes(self) -> np.ndarray:
-        ds = self._dataset if self._dataset is not None else self.load()
-        return ds.longitude.values
+    # --- czas i geometria ---
+    @cached_property
+    def years(self) -> np.ndarray:
+        return self.times.astype('datetime64[Y]').astype(int) + 1970
 
     @property
     def num_grid_points(self) -> int:
-        return len(self.latitudes) * len(self.longitudes)
+        return self.states.shape[1]
 
-    @property
+    @cached_property
+    def node_coords(self) -> np.ndarray:
+        """(N, 2): szerokość i długość geograficzna każdego węzła."""
+        lat, lon = np.meshgrid(self.latitudes, self.longitudes, indexing='ij')
+        return np.stack([lat.ravel(), lon.ravel()], axis=1)
+
+    @cached_property
+    def static_features(self) -> np.ndarray:
+        """(N, 4): lat, lon, maska lądu, wysokość; wszystko w skali ok. [-1, 1]."""
+        def unit(x):
+            half = (x.max() - x.min()) / 2
+            return (x - (x.max() + x.min()) / 2) / (half if half > 0 else 1.0)
+        lat, lon = self.node_coords.T
+        return np.stack([
+            unit(lat), unit(lon),
+            self.static_fields['lsm'] * 2 - 1,
+            self.static_fields['orography'] / 1000.0,
+        ], axis=1).astype('float32')
+
+    @cached_property
     def city_points(self) -> list[CityGridPoint]:
-        if self._city_points is None:
-            ds = self._dataset if self._dataset is not None else self.load()
-            self._city_points = resolve_city_grid_points(
-                ds.latitude.values,
-                ds.longitude.values,
-                TARGET_CITIES,
-            )
-        return self._city_points
+        return resolve_city_grid_points(self.latitudes, self.longitudes, TARGET_CITIES)
 
-    def log_city_grid_mapping(self) -> None:
-        for pt in self.city_points:
-            print(
-                f'  {pt.name}: target=({pt.target_lat:.2f}, {pt.target_lon:.2f}) '
-                f'→ grid=({pt.grid_lat:.2f}, {pt.grid_lon:.2f}) '
-                f'[lat_idx={pt.lat_idx}, lon_idx={pt.lon_idx}]'
-            )
+    @cached_property
+    def city_nodes(self) -> np.ndarray:
+        """Indeksy węzłów 5 miast — jedyne miejsce, na którym oceniamy modele."""
+        return np.array([p.flat_index_for(len(self.longitudes)) for p in self.city_points])
