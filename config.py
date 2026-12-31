@@ -197,9 +197,10 @@ PROFILES = {
 # ==========================================
 # 6. MODELE
 # ==========================================
+# Wartości GNN wybrane w profilu dev na roku 2021, uzasadnienie: docs/metodologia_i_wyniki.md.
 @dataclass(frozen=True)
 class GNNConfig:
-    graph_mode: str = '8'          # '8' | 'radius' | 'multiscale' | 'none'
+    graph_mode: str = 'multiscale'  # '8' | 'radius' | 'multiscale' | 'none'
     radius_km: float = 60.0        # tylko dla 'radius'
     long_stride: int = 4           # tylko dla 'multiscale'
     hidden: int = 64
@@ -208,7 +209,7 @@ class GNNConfig:
     lam: float = 0.0               # waga każdego kroku po pierwszym
     lam_warmup_epochs: int = 0     # przez tyle epok lambda = 0
     batch_size: int = 16
-    lr: float = 1e-3
+    lr: float = 2e-3
     weight_decay: float = 1e-4
 
 
@@ -247,14 +248,14 @@ GNN_VARIANTS = {
 SUITES = {
     # Rollout bez rozgrzewki: przy 2 epokach wariant `_curr` nigdy nie włączyłby drugiego kroku.
     'smoke': ('persistence', 'xgboost', 'lstm', 'gnn:1step', 'gnn:rollout_lam1.0',
-              'gnn:graph_none', 'gnn:graph_multiscale'),
+              'gnn:graph_8', 'gnn:graph_none'),
+    # Komplet biegów do pracy, od najważniejszych. Niżej te same biegi podzielone na części.
+    'thesis': ('persistence', 'xgboost', 'lstm', 'gnn:1step', 'gnn:rollout_lam1.0_curr',
+               'gnn:graph_8', 'gnn:graph_none'),
     'benchmark': ('persistence', 'xgboost', 'lstm', 'gnn:1step'),
-    'hypothesis': ('persistence', 'gnn:1step', 'gnn:rollout_lam1.0', 'gnn:rollout_lam1.0_curr'),
-    # Wariant z grafem bazowym to po prostu 'gnn:1step', więc go nie powtarzamy.
-    'ablation': ('gnn:1step',) + tuple(
-        f'gnn:graph_{m}' for m in ('8', 'none', 'radius', 'multiscale')
-        if m != GNN_BASE.graph_mode
-    ),
+    'hypothesis': ('persistence', 'gnn:1step', 'gnn:rollout_lam1.0_curr'),
+    # Graf bazowy (multiscale) to po prostu 'gnn:1step', więc go nie powtarzamy.
+    'ablation': ('gnn:1step', 'gnn:graph_8', 'gnn:graph_none'),
 }
 
 # ==========================================

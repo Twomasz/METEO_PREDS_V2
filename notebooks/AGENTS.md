@@ -21,7 +21,8 @@ Notebook tylko uruchamia polecenia. Cała logika jest w `src/`, a konfiguracja w
 | Notebook | Polecenia | Sesja |
 |---|---|---|
 | `01_download.ipynb` | `scripts.download_full_drive` | CPU, raz |
-| `03_train.ipynb` | `src.run_experiment`, `src.summarize` | GPU L4 |
+| `02_strojenie_dev.ipynb` | archiwum logów strojenia, nie uruchamiać | – |
+| `03_train.ipynb` | `src.run_experiment --profile thesis`, `src.summarize` | GPU L4 |
 
 ## Typowe błędy
 

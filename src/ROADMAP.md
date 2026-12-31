@@ -73,9 +73,9 @@ tylko +2h, a prognoza +24h wymaga 24 przejść modelu zamiast 8.
 
 ## Do zrobienia
 
-- [ ] Pełne pobranie danych na Drive
-- [ ] Profil `dev`: `lr`, `hidden`, graf `8` czy `multiscale`
-- [ ] `--estimate`, potem `thesis`: benchmark, hipoteza, ablacja
+- [x] Pełne pobranie danych na Drive
+- [x] Profil `dev`: graf `multiscale`, `hidden=64`, `lr=2e-3`, rollout λ=1 z rozgrzewką
+- [ ] `thesis` na 2022: jeden bieg `notebooks/03_train.ipynb`
 - [ ] Opcjonalnie: wariant Direct Multi-Horizon dla GNN
 
 ## Historia
@@ -83,4 +83,5 @@ tylko +2h, a prognoza +24h wymaga 24 przejść modelu zamiast 8.
 | Data | Decyzja |
 |---|---|
 | 2026-08 | GCP zamiast CDS API; cele t2m, msl, u10, v10 |
+| 2026-12-31 | Koniec strojenia, uzasadnienie w `docs/metodologia_i_wyniki.md` |
 | 2026-12-30 | Refaktoryzacja: lata 2018–2022, krok jako parametr, wspólna ewaluacja, GNN z rolloutem |

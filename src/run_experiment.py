@@ -1,8 +1,8 @@
 """Wspólny punkt wejścia wszystkich eksperymentów.
 
     python -m src.run_experiment --profile smoke
-    python -m src.run_experiment --profile thesis --suite benchmark --estimate
-    python -m src.run_experiment --profile thesis --suite benchmark
+    python -m src.run_experiment --profile thesis --estimate
+    python -m src.run_experiment --profile thesis
     python -m src.run_experiment --profile dev --models gnn:1step --lr 5e-4 --hidden 128
 
 Każdy bieg ma katalog `{profil}_{krok}h_{model}_{wariant}_seed{seed}`. Ukończone biegi są
@@ -188,7 +188,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--profile', required=True, choices=sorted(PROFILES))
-    p.add_argument('--suite', choices=sorted(SUITES), help='zestaw biegów (domyślnie smoke/benchmark)')
+    p.add_argument('--suite', choices=sorted(SUITES), help='zestaw biegów (domyślnie zgodny z profilem)')
     p.add_argument('--models', nargs='+', help='np. persistence xgboost lstm gnn:1step')
     p.add_argument('--env', choices=['auto', 'local', 'colab'])
     p.add_argument('--dataset', choices=sorted(DATASETS))
@@ -222,7 +222,8 @@ def main(argv=None) -> None:
     spec = DATASETS[args.dataset or env.default_dataset]
     device = pick_device(args.device)
     seeds = tuple(args.seeds or profile.seeds)
-    items = args.models or SUITES[args.suite or ('smoke' if profile.name == 'smoke' else 'benchmark')]
+    suite = args.suite or (profile.name if profile.name in SUITES else 'benchmark')
+    items = args.models or SUITES[suite]
     overrides = {k: getattr(args, k) for k in OVERRIDES if getattr(args, k) is not None}
     runs = plan_runs(items, profile, seeds, overrides)
     if args.tag:

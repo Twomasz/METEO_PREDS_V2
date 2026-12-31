@@ -25,7 +25,7 @@ from src.training.train_lstm import LSTMTrainer
 from src.training.train_xgboost import XGBoostTrainer
 
 CPU = torch.device('cpu')
-SMALL = GNNConfig(hidden=8, layers=2, batch_size=4)
+SMALL = GNNConfig(graph_mode='8', hidden=8, layers=2, batch_size=4)
 PROFILE = replace(PROFILES['smoke'], max_samples=8, num_boost_round=3)
 
 

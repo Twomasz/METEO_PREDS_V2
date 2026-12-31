@@ -1,21 +1,26 @@
-.idea
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+logs/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Dane i wyniki (nigdy w repozytorium)
+data_local/
+results_local/
+results_drive/
+*.zarr/
+*.tar
+*.npz
 *.zip
-/data/
-/data_local/
-/results_local/
-/logs
-/venv
 
 # custom patter in the folders to ignore
 ignore/
 
-# ignore pycache
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-*.pyw
-*.pyz
-*.pywz
-*.pyzw
-*.pyz
+# ignore DVSC and JetBrains IDEs
+.DS_Store
+.idea
+.vscode
